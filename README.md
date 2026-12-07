@@ -259,10 +259,14 @@ Levels, at quality 30 (time on a four-core laptop processor from 2019, restorati
 | 6 | +0.89 dB | 0.7-0.8 | +2.66 dB (default) | 1.3-1.4 |
 
 The times are those of 0.8.2, measured on pictures of 0.6 and 20 megapixels; a range gives
-both. *0.8.2* writes the same pictures as 0.8.1, byte for byte on every test file, in a
-quarter to a third less time and, from 2 megapixels up, with a fifth to a third less
-memory: the smoothing stage, the denoising over the block shifts, the verification of the
-output and the classifier's pixel-grid test were reorganized, not changed.
+both. *0.8.2* takes a quarter to a third less time than 0.8.1 and, from 2 megapixels up, a
+fifth to a third less memory: the smoothing stage, the denoising over the block shifts, the
+verification of the output and the classifier's pixel-grid test were reorganized, not
+changed. Its output was compared with that of a 0.8.1 build on files made for the purpose:
+wallpaper photographs of 0.6 to 20 megapixels re-compressed at quality 10 to 95 (4:2:0,
+4:4:4, 4:2:2, 4:4:0, 4:1:1, grayscale), a synthetic drawing, a re-saved JPEG, bitmaps that
+were JPEGs once and synthetic pixel art. It was the same, byte for byte, on every route.
+The reference sets of this section were not run again.
 
 When the method is wrong: drawings sent down the photo route still gain +1.10 / +1.27 /
 +1.64 dB at quality 10 / 30 / 70 (instead of +2.07 / +2.66 / +2.96). Kodak photographs sent
