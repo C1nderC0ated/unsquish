@@ -1,7 +1,7 @@
 # Unsquish
 
 Un-squishes compressed images: JPEG artifact restoration, pixel-art upscaling and verified
-lossless re-saving, in one Windows exe with a window and a command line. Version 0.8.1.
+lossless re-saving, in one Windows exe with a window and a command line. Version 0.8.2.
 
 `unsquish.exe` is the whole tool in a single Windows executable: content classification,
 JPEG restoration, pixel-art upscaling, lossless re-saving, JPEG XL output, a before/after
@@ -253,12 +253,16 @@ Levels, at quality 30 (time on a four-core laptop processor from 2019, restorati
 | Level | Kodak photographs | s per megapixel | Drawings | s per megapixel |
 |---|---|---|---|---|
 | 2 | +0.74 dB | 0.1 | +0.89 dB | 0.1 |
-| 3 | +0.78 dB | 0.1-0.2 | +1.80 dB | 0.4-0.7 |
-| 4 | +0.85 dB (default) | 0.4-0.7 | +2.21 dB | 0.7-1.1 |
-| 5 | +0.87 dB | 0.6-0.9 | +2.49 dB | 1.1-1.5 |
-| 6 | +0.89 dB | 0.9-1.1 | +2.66 dB (default) | 1.6-1.9 |
+| 3 | +0.78 dB | 0.1-0.2 | +1.80 dB | 0.4 |
+| 4 | +0.85 dB (default) | 0.3-0.4 | +2.21 dB | 0.6 |
+| 5 | +0.87 dB | 0.5 | +2.49 dB | 0.9 |
+| 6 | +0.89 dB | 0.7-0.8 | +2.66 dB (default) | 1.3-1.4 |
 
-The smaller time is for a 22-megapixel picture, the larger for pictures under one megapixel.
+The times are those of 0.8.2, measured on pictures of 0.6 and 20 megapixels; a range gives
+both. *0.8.2* writes the same pictures as 0.8.1, byte for byte on every test file, in a
+quarter to a third less time and, from 2 megapixels up, with a fifth to a third less
+memory: the smoothing stage, the denoising over the block shifts, the verification of the
+output and the classifier's pixel-grid test were reorganized, not changed.
 
 When the method is wrong: drawings sent down the photo route still gain +1.10 / +1.27 /
 +1.64 dB at quality 10 / 30 / 70 (instead of +2.07 / +2.66 / +2.96). Kodak photographs sent
@@ -346,12 +350,14 @@ The benchmark and the regression suite are in `tools/` (see Building).
 - An earlier compression is recognized only when the picture was not resized in between
   (a crop is fine) and the first compression used a standard table. Resized pictures gain
   little. Flat-color drawings saved again as JPEG are recognized about half the time.
-- Time: the default photo setting takes about 0.4 s per megapixel, the default art
-  setting about 1.6 s per megapixel, plus writing the output. Level 2 takes a fifth of the
-  time for photographs and keeps most of their gain.
-- Memory: about 80 MB per megapixel for photographs and 110 MB for drawings (a
-  22-megapixel photograph: 1.8 GB). When the smoothing stage would need more than half of
-  the machine's memory it is skipped and the log says so.
+- Time: the default photo setting takes about 0.3 to 0.4 s per megapixel, the default art
+  setting about 1.3 to 1.4 s per megapixel, plus about 0.2 s per megapixel for writing and
+  verifying the JPEG XL file. Level 2 takes a fifth of the time for photographs and keeps
+  most of their gain.
+- Memory: on a 20-megapixel picture about 70 MB per megapixel for photographs and 85 MB
+  for drawings (a 22-megapixel photograph: about 1.6 GB); small pictures need more per
+  megapixel (a 2-megapixel one about 260 to 290 MB). When the smoothing stage would need
+  more than half of the machine's memory it is skipped and the log says so.
 - Grayscale JPEGs keep one channel in JPEG XL and PNG output; a color ICC profile on a gray
   picture (or a gray one on a color picture) is dropped. CMYK and 12-bit JPEGs are copied,
   not restored.

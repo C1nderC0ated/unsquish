@@ -27,7 +27,7 @@ public sealed class RunResult { public Dictionary<string, int> Counts = new(); p
 /// <summary>Everything the tool does, driven by Options; reports through callbacks so the CLI and the window share it.</summary>
 public static class Engine
 {
-    public const string Version = "0.8.1";
+    public const string Version = "0.8.2";
 
     public static RunResult Run(Options o, Action<string, ConsoleColor?> log, Action<int, int>? progress = null, CancellationToken ct = default)
     {

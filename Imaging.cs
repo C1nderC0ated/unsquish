@@ -279,7 +279,7 @@ public static class Classifier
         res.HardRatioNative = Math.Round(HardRatioOnCrops(full), 3);
         // nearest-neighbor grid test on a full-resolution centre crop: NN round trip must beat bilinear clearly
         var crop = full.CenterCrop(384);
-        double bestGain = 0;
+        double bestGain = 0; int[]? sum1 = null; long[]? sum2 = null;   // tables of the grid test, shared by all its calls
         foreach (int k in new[] { 2, 3, 4, 5, 6, 8 })
         {
             int kw = crop.W / k * k, kh = crop.H / k * k;
@@ -288,7 +288,7 @@ public static class Classifier
             // nearest-neighbor round trip (middle sample of each k x k cell) versus a smooth round trip
             // (k x k box average, then bilinear). A real pixel grid reproduces exactly under the first and
             // blurs under the second; a photo or anti-aliased drawing does not prefer the first.
-            var (pn, ox, oy) = BestPhaseNn(c, k);   // a cropped or padded sprite rarely starts on a cell boundary: try every grid phase
+            var (pn, ox, oy) = BestPhaseNn(c, k, ref sum1, ref sum2);   // a cropped or padded sprite rarely starts on a cell boundary: try every grid phase
             var bl = BoxDown(c, k).ResampleBilinear(kw, kh);
             double pb = RgbImage.Psnr(c, bl);
             double gain = pn - pb;
@@ -305,7 +305,7 @@ public static class Classifier
             // the phase decides where the undo samples: re-measure it on a larger area, so a featureless centre
             // (sky, a flat background) does not leave the choice to a tie between phases
             var big = full.CenterCrop(1024); int k = res.GridK;
-            var (_, ox, oy) = BestPhaseNn(CropTopLeft(big, big.W / k * k, big.H / k * k), k);
+            var (_, ox, oy) = BestPhaseNn(CropTopLeft(big, big.W / k * k, big.H / k * k), k, ref sum1, ref sum2);
             int bx0 = (full.W - big.W) / 2, by0 = (full.H - big.H) / 2;
             res.GridPhaseX = ((bx0 - ox) % k + k) % k; res.GridPhaseY = ((by0 - oy) % k + k) % k;
         }
@@ -404,15 +404,18 @@ public static class Classifier
         double thr = noise * noise; const int Band = 64;
         int bands = (h + Band - 1) / Band;
         // a band of 64 rows holds whole rows of tiles, so no two bands add to the same tile
-        Parallel.For(0, bands, Restorer.Par, b =>
+        // the band buffers are allocated once per worker: every element a band reads, it has written before
+        Parallel.For(0, bands, Restorer.Par,
+            () => new float[][] { new float[(Band + 6) * w], new float[w], new float[(Band + 4) * w], new float[(Band + 4) * w], new float[(Band + 4) * w], new float[w], new float[w], new float[w] },
+            (b, _, wk) =>
         {
             int y0 = b * Band, y1 = Math.Min(h, y0 + Band), r0 = y0 - 2, n = y1 + 2 - r0;
             // luma rows lo .. hi cover the central differences of tensor rows r0 .. y1 + 1 (clamped into the picture)
-            int lo = Math.Max(0, r0 - 1), hi = Math.Min(h - 1, y1 + 2); var lum = new float[(hi - lo + 1) * w]; var buf = new float[w];
+            int lo = Math.Max(0, r0 - 1), hi = Math.Min(h - 1, y1 + 2); var lum = wk[0]; var buf = wk[1];
             for (int r = lo; r <= hi; r++) { luma(r, buf); Array.Copy(buf, 0, lum, (r - lo) * w, w); }
             // tensor rows, each box-filtered along the row
-            var txx = new float[n * w]; var txy = new float[n * w]; var tyy = new float[n * w];
-            var jxx = new float[w]; var jxy = new float[w]; var jyy = new float[w];
+            var txx = wk[2]; var txy = wk[3]; var tyy = wk[4];
+            var jxx = wk[5]; var jxy = wk[6]; var jyy = wk[7];
             for (int k = 0; k < n; k++)
             {
                 int r = Math.Clamp(r0 + k, 0, h - 1);
@@ -447,7 +450,8 @@ public static class Classifier
                     int ti = trow + x / tile; res.L1[ti] += (t + disc) / 2; res.L2[ti] += (t - disc) / 2; res.Active[ti]++;
                 }
             }
-        });
+            return wk;
+        }, _ => { });
         return res;
     }
     /// <summary>Texture of a native-resolution centre crop (up to 512x512). soft: among neighbouring pixel pairs that
@@ -527,24 +531,57 @@ public static class Classifier
         return any > 0 ? (double)hard / any : 0;
     }
     /// <summary>PSNR of the nearest-neighbor round trip (every pixel replaced by the middle sample of its k x k cell)
-    /// at the best of the k*k possible grid phases.</summary>
-    static (double psnr, int ox, int oy) BestPhaseNn(RgbImage c, int k)
+    /// at the best of the k*k possible grid phases. The squared error is formed in whole numbers: a cell whose pixels
+    /// are all replaced by its middle sample m contributes sum v^2 - 2 m sum v + count m^2 per channel, read from
+    /// prefix sums of v and v^2. The total equals the sum RgbImage.Psnr forms in doubles (whole numbers far below
+    /// 2^53), so the result is the one that building every round trip and measuring it gives.</summary>
+    /// <param name="sum1">prefix-sum tables of one channel, kept by the caller across calls; allocated here when missing or too small</param>
+    static (double psnr, int ox, int oy) BestPhaseNn(RgbImage c, int k, ref int[]? sum1, ref long[]? sum2)
     {
-        int w = c.W, h = c.H; var nn = new RgbImage(w, h); var src = c.Rgb; var dst = nn.Rgb; double best = 0; int bx = 0, by = 0;
+        int w = c.W, h = c.H, n = c.Rgb.Length, W1 = w + 1, size = W1 * (h + 1); var src = c.Rgb;
+        if (sum1 == null || sum1.Length < size) sum1 = new int[size];
+        if (sum2 == null || sum2.Length < size) sum2 = new long[size];
+        int[] s1 = sum1; long[] s2 = sum2;
+        var se = new long[k * k];
+        for (int ch = 0; ch < 3; ch++)
+        {
+            // prefix sums of this channel (row 0 and column 0 are zero). The crops are at most 1024 x 1024, so a sum of
+            // samples stays far below 2^31; the addition is checked all the same.
+            Array.Clear(s1, 0, W1); Array.Clear(s2, 0, W1);
+            for (int y = 0; y < h; y++)
+            {
+                int r1 = 0; long r2 = 0; int row = (y + 1) * W1, up = y * W1; s1[row] = 0; s2[row] = 0;
+                for (int x = 0; x < w; x++) { int v = src[(y * w + x) * 3 + ch]; r1 += v; r2 += v * v; s1[row + x + 1] = checked(s1[up + x + 1] + r1); s2[row + x + 1] = s2[up + x + 1] + r2; }
+            }
+            for (int oy = 0; oy < k; oy++)
+                for (int ox = 0; ox < k; ox++)
+                {
+                    long e = 0;
+                    for (int qy = 0; qy <= (h - 1 + oy) / k; qy++)
+                    {
+                        // the rows whose (y + oy) / k is qy, and the row they are all read from
+                        int y0 = Math.Max(0, qy * k - oy), y1 = Math.Min(h - 1, qy * k - oy + k - 1), sy = Math.Clamp(qy * k - oy + k / 2, 0, h - 1);
+                        if (y1 < y0) continue;
+                        for (int qx = 0; qx <= (w - 1 + ox) / k; qx++)
+                        {
+                            int x0 = Math.Max(0, qx * k - ox), x1 = Math.Min(w - 1, qx * k - ox + k - 1), sx = Math.Clamp(qx * k - ox + k / 2, 0, w - 1);
+                            if (x1 < x0) continue;
+                            long cnt = (long)(x1 - x0 + 1) * (y1 - y0 + 1), mid = src[(sy * w + sx) * 3 + ch];
+                            int a = y0 * W1 + x0, b = y0 * W1 + x1 + 1, lc = (y1 + 1) * W1 + x0, d = (y1 + 1) * W1 + x1 + 1;
+                            long sum = (long)s1[d] - s1[b] - s1[lc] + s1[a], sq = s2[d] - s2[b] - s2[lc] + s2[a];
+                            e += sq - 2 * mid * sum + cnt * mid * mid;
+                        }
+                    }
+                    se[oy * k + ox] += e;
+                }
+        }
+        double best = 0; int bx = 0, by = 0;
         for (int oy = 0; oy < k; oy++)
             for (int ox = 0; ox < k; ox++)
             {
-                for (int y = 0; y < h; y++)
-                {
-                    int sy = Math.Clamp((y + oy) / k * k - oy + k / 2, 0, h - 1);
-                    for (int x = 0; x < w; x++)
-                    {
-                        int sx = Math.Clamp((x + ox) / k * k - ox + k / 2, 0, w - 1);
-                        int s = (sy * w + sx) * 3, d = (y * w + x) * 3;
-                        dst[d] = src[s]; dst[d + 1] = src[s + 1]; dst[d + 2] = src[s + 2];
-                    }
-                }
-                double p = RgbImage.Psnr(c, nn); if (p > best) { best = p; bx = ox; by = oy; }
+                long e = se[oy * k + ox];
+                double p = e == 0 ? 120 : 10 * Math.Log10(255.0 * 255.0 * n / (double)e);
+                if (p > best) { best = p; bx = ox; by = oy; }
                 if (best >= 120) return (best, bx, by);
             }
         return (best, bx, by);

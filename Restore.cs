@@ -14,6 +14,9 @@
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Unsquish;
 
@@ -128,6 +131,7 @@ public static class Restorer
         float[][]? full = null; RgbImage result;
         if (tv)
         {
+            GC.Collect();   // the scratch arrays of the earlier stages are unreachable now: free them before the largest allocation
             try { full = TotalVariation(ci, planes, p, stats, wf, hf); }
             catch (OutOfMemoryException) { full = null; GC.Collect(); stats.Note = "not enough free memory for the smoothing stage, which was skipped"; }
         }
@@ -316,13 +320,19 @@ public static class Restorer
         for (int k = 1; k < 64; k++) { float q = pl.Q1 != null && pl.Q1[k] > 0f ? pl.Q1[k] : pl.Q[k]; noise[k] = p.ShiftStrength * q * q / 12f; }
         int step = p.Shifts >= 64 ? 1 : (p.Shifts >= 16 ? 2 : 4), shifts = 0, vs = Vector<float>.Count;
         for (int sy = 0; sy < 8; sy += step)
-            for (int sx = 0; sx < 8; sx += step)
             {
-                shifts++; int ox = sx, oy = sy, nbx = (pw - ox) / 8, nby = (ph - oy) / 8;
+                int oy = sy, nby = (ph - oy) / 8, y1 = oy + nby * 8, perRow = 0;
+                for (int sx = 0; sx < 8; sx += step) perRow++;
+                shifts += perRow;
+                // One parallel loop per vertical shift: a block row runs all its horizontal shifts while its eight sample
+                // rows are in the cache. Every sample still receives one contribution per shift, in the order of the shifts.
                 Parallel.For(0, nby, Par, by =>
                 {
                     Span<float> s = stackalloc float[64], f = stackalloc float[64];
                     var v128 = new Vector<float>(128f);
+                    for (int sx = 0; sx < 8; sx += step)
+                    {
+                    int ox = sx, nbx = (pw - ox) / 8, x1 = ox + nbx * 8;
                     for (int bx = 0; bx < nbx; bx++)
                     {
                         int i0 = (oy + by * 8) * pw + ox + bx * 8;
@@ -352,15 +362,21 @@ public static class Restorer
                             for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) acc[i0 + j * pw + i] += s[j * 8 + i] + 128f;
                         }
                     }
+                    // the strips this shifted grid does not reach keep the input
+                    for (int j = 0; j < 8; j++)
+                    {
+                        int row = (oy + by * 8 + j) * pw;
+                        for (int x = 0; x < ox; x++) acc[row + x] += pad[row + x];
+                        for (int x = x1; x < pw; x++) acc[row + x] += pad[row + x];
+                    }
+                    }
                 });
-                // the strips a shifted grid does not reach keep the input
-                int x1 = ox + nbx * 8, y1 = oy + nby * 8;
+                // rows that no block row of this vertical shift reaches: one addition per horizontal shift, as before
                 for (int y = 0; y < ph; y++)
                 {
+                    if (y >= oy && y < y1) continue;
                     int row = y * pw;
-                    if (y < oy || y >= y1) { for (int x = 0; x < pw; x++) acc[row + x] += pad[row + x]; continue; }
-                    for (int x = 0; x < ox; x++) acc[row + x] += pad[row + x];
-                    for (int x = x1; x < pw; x++) acc[row + x] += pad[row + x];
+                    for (int n = 0; n < perRow; n++) for (int x = 0; x < pw; x++) acc[row + x] += pad[row + x];
                 }
             }
         float inv = 1f / shifts;
@@ -469,16 +485,42 @@ public static class Restorer
     {
         int n = ci.Planes.Length, N = Wf * Hf, vs = Vector<float>.Count;
         var u = new float[n][]; var ub = new float[n][]; var px = new float[n][]; var py = new float[n][];
-        for (int c = 0; c < n; c++) { u[c] = Spread(ci.Planes[c], planes[c], Wf, Hf, p.SmoothStart); ub[c] = (float[])u[c].Clone(); px[c] = new float[N]; py[c] = new float[N]; }
         // channels that are solved for: not a kept luma, not a plane whose quantization is unknown
         var mv = new bool[n]; int moving = 0;
         for (int c = 0; c < n; c++) { mv[c] = !(p.ChromaOnly && c == 0) && !ci.Planes[c].Frozen; if (mv[c]) moving++; }
+        // A channel that is not solved for is never written, so one array serves as u and as its extrapolation,
+        // and a full-resolution plane that already lies on the working grid is used as it is (Spread would copy it).
+        for (int c = 0; c < n; c++)
+        {
+            var pl = ci.Planes[c];
+            if (mv[c]) u[c] = Spread(pl, planes[c], Wf, Hf, p.SmoothStart);
+            else { u[c] = pl.Fx == 1 && pl.Fy == 1 && pl.W == Wf && pl.H == Hf ? planes[c] : Spread(pl, planes[c], Wf, Hf, p.SmoothStart); ub[c] = u[c]; }
+        }
         if (moving == 0) return u;
-        // with luma kept, the joint norm already lets chroma move freely wherever luma is busy
-        float[]? guard = p.Guard > 0f && !p.ChromaOnly
-            ? TextureGuard(u[0], Wf, Hf, (float)NoiseScale(ci.Planes[0]) * p.Guard, Math.Max(1, p.GuardRadius), p.GuardLo, p.GuardHi) : null;
+        // With luma kept, the joint norm already lets chroma move freely wherever luma is busy. Otherwise the guard
+        // is built before the other fields exist, and the first pair of dual fields lends it its scratch.
+        px[0] = new float[N]; py[0] = new float[N];
+        float[]? guard = null;
+        if (p.Guard > 0f && !p.ChromaOnly)
+        {
+            guard = TextureGuard(u[0], Wf, Hf, (float)NoiseScale(ci.Planes[0]) * p.Guard, Math.Max(1, p.GuardRadius), p.GuardLo, p.GuardHi, px[0], py[0]);
+            Array.Clear(px[0]); Array.Clear(py[0]);
+        }
+        for (int c = 0; c < n; c++) { if (mv[c]) ub[c] = (float[])u[c].Clone(); if (c > 0) { px[c] = new float[N]; py[c] = new float[N]; } }
         var lo = new float[n][]; var hi = new float[n][];
-        for (int c = 0; c < n; c++) if (mv[c]) Bounds(ci.Planes[c], p.Shrink, out lo[c], out hi[c]);
+        // For a plain JPEG plane the bins follow from the levels and the steps. They are computed inside the
+        // projection with the operations of CoefPlane.Interval instead of being stored as two floats per coefficient.
+        var fly = new bool[n]; var qv = new float[n][]; var halfv = new float[n][]; var sqv = new float[n][];
+        for (int c = 0; c < n; c++)
+        {
+            if (!mv[c]) continue;
+            var pl = ci.Planes[c];
+            fly[c] = Avx2.IsSupported && Vec && vs == 8 && pl.Obs == null && pl.Q1 == null && Array.TrueForAll(pl.Delta, v => v == 0f);
+            if (!fly[c]) { Bounds(pl, p.Shrink, out lo[c], out hi[c]); continue; }
+            qv[c] = new float[64]; halfv[c] = new float[64]; sqv[c] = new float[64];
+            for (int k = 0; k < 64; k++) { float q = pl.Q[k]; qv[c][k] = q; halfv[c][k] = 0.5f * q; sqv[c][k] = p.Shrink * q; }
+        }
+        bool shrinkBins = p.Shrink < 0.5f;
         // the data term: the coefficients the stage starts from. Without it the bins alone hold the picture, and every
         // pixel whose guard weight is not exactly zero is flattened as far as they allow, sooner or later.
         float[][]? anchor = null;
@@ -531,38 +573,21 @@ public static class Restorer
                     if (n2 > rad * rad) { float s = rad / MathF.Sqrt(n2); for (int c = 0; c < n; c++) { px[c][i] *= s; py[c][i] *= s; } }
                 }
             });
-            // ---- primal descent: the gradient step goes into ub (as scratch). The dual field is zero in the last
-            //      column and row, which makes the backward differences below the negative adjoint of the forward ones.
-            Parallel.For(0, Hf, Par, y =>
-            {
-                int row = y * Wf; bool firstRow = y == 0;
-                for (int c = 0; c < n; c++)
-                {
-                    if (!mv[c]) continue;
-                    var pxc = px[c]; var pyc = py[c]; var uc = u[c]; var ubc = ub[c];
-                    ubc[row] = uc[row] + tau * (pxc[row] + (firstRow ? pyc[row] : pyc[row] - pyc[row - Wf]));
-                    int x = 1;
-                    if (simd)
-                    {
-                        var vtau = new Vector<float>(tau);
-                        for (; x + vs <= Wf; x += vs)
-                        {
-                            int i = row + x;
-                            var d = new Vector<float>(pxc, i) - new Vector<float>(pxc, i - 1) + new Vector<float>(pyc, i);
-                            if (!firstRow) d -= new Vector<float>(pyc, i - Wf);
-                            (new Vector<float>(uc, i) + vtau * d).CopyTo(ubc, i);
-                        }
-                    }
-                    for (; x < Wf; x++) { int i = row + x; ubc[i] = uc[i] + tau * (pxc[i] - pxc[i - 1] + (firstRow ? pyc[i] : pyc[i] - pyc[i - Wf])); }
-                }
-            });
-            // ---- projection into the bins, then over-relaxation
+            // ---- primal descent, then projection into the bins and over-relaxation. The gradient step of a channel
+            //      (it goes into ub as scratch) is taken for the sample rows of one block row right before the blocks
+            //      of that row are projected, while those rows are in the cache. It reads only the dual fields, which
+            //      this phase does not write, and its own rows of u.
             double change = 0;
             for (int c = 0; c < n; c++)
             {
                 if (!mv[c]) continue;
                 var pl = ci.Planes[c]; var uc = u[c]; var ubc = ub[c]; var loc = lo[c]; var hic = hi[c]; var anc = anchor?[c];
+                var pxc = px[c]; var pyc = py[c];
+                bool flyc = fly[c]; var qc = qv[c]; var hc = halfv[c]; var sc = sqv[c]; var levels = pl.Coef;
                 int fx = pl.Fx, fy = pl.Fy; float inv = 1f / (fx * fy); bool full = fx == 1 && fy == 1;
+                // 2x2-subsampled planes take a vector path with the same operations in the same order per sample.
+                // The sum of the changes is only read when Tol > 0, so that case keeps the scalar path.
+                bool fast420 = fx == 2 && fy == 2 && Avx2.IsSupported && !(p.Tol > 0f);
                 float sd = (float)NoiseScale(pl);
                 float t = tau * p.Fidelity / (sd * sd) * inv, t1 = 1f / (1f + t);       // prox of the data term, seen through the box mean
                 object gate = new(); double planeChange = 0;
@@ -570,12 +595,28 @@ public static class Restorer
                 {
                     Span<float> s = stackalloc float[64], f = stackalloc float[64], d = stackalloc float[64];
                     var v128 = new Vector<float>(128f); var moved = Vector<float>.Zero;
+                    for (int y = by * 8 * fy, yEnd = y + 8 * fy; y < yEnd; y++) PrimalRow(pxc, pyc, uc, ubc, y, Wf, tau, simd, vs);
                     for (int bx = 0; bx < pl.Bw; bx++)
                     {
                         int o = (by * pl.Bw + bx) * 64, i0 = by * 8 * fy * Wf + bx * 8 * fx;
                         // the block as this plane sees it: the samples themselves, or their box means
                         if (full && Vec)
                             for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i += vs) (new Vector<float>(ubc, i0 + j * Wf + i) - v128).CopyTo(s.Slice(j * 8 + i));
+                        else if (fast420)
+                        {
+                            ref float ub0 = ref MemoryMarshal.GetArrayDataReference(ubc); ref float sr = ref MemoryMarshal.GetReference(s);
+                            var vinv = Vector256.Create(inv); var w128 = Vector256.Create(128f);
+                            for (int j = 0; j < 8; j++)
+                            {
+                                nuint r = (nuint)(i0 + 2 * j * Wf), r2 = r + (nuint)Wf;
+                                Vector256<float> a0 = Vector256.LoadUnsafe(ref ub0, r), a1 = Vector256.LoadUnsafe(ref ub0, r + 8), b0 = Vector256.LoadUnsafe(ref ub0, r2), b1 = Vector256.LoadUnsafe(ref ub0, r2 + 8);
+                                // even and odd samples of each row, in order: ((x00 + x01) + x10) + x11 as the scalar loop adds them
+                                var e0 = Avx2.Permute4x64(Avx.Shuffle(a0, a1, 0x88).AsDouble(), 0xD8).AsSingle(); var o0 = Avx2.Permute4x64(Avx.Shuffle(a0, a1, 0xDD).AsDouble(), 0xD8).AsSingle();
+                                var e1 = Avx2.Permute4x64(Avx.Shuffle(b0, b1, 0x88).AsDouble(), 0xD8).AsSingle(); var o1 = Avx2.Permute4x64(Avx.Shuffle(b0, b1, 0xDD).AsDouble(), 0xD8).AsSingle();
+                                var sum = ((e0 + o0) + e1) + o1;
+                                (sum * vinv - w128).StoreUnsafe(ref sr, (nuint)(j * 8));
+                            }
+                        }
                         else
                             for (int j = 0; j < 8; j++)
                                 for (int i = 0; i < 8; i++)
@@ -590,7 +631,25 @@ public static class Restorer
                             if (Vec) { var vt = new Vector<float>(t); var vt1 = new Vector<float>(t1); for (int k = 0; k < 64; k += vs) ((new Vector<float>(f.Slice(k)) + vt * new Vector<float>(anc, o + k)) * vt1).CopyTo(f.Slice(k)); }
                             else for (int k = 0; k < 64; k++) f[k] = (f[k] + t * anc[o + k]) * t1;
                         }
-                        if (Vec)
+                        if (flyc)
+                        {
+                            ref short cr = ref MemoryMarshal.GetArrayDataReference(levels); ref float q0 = ref MemoryMarshal.GetArrayDataReference(qc);
+                            ref float h0 = ref MemoryMarshal.GetArrayDataReference(hc); ref float s0 = ref MemoryMarshal.GetArrayDataReference(sc);
+                            for (int k = 0; k < 64; k += 8)
+                            {
+                                // CoefPlane.Interval for a plain plane: centre = level * q, [centre - q/2 - 0, centre + q/2 + 0], narrowed to centre -+ shrink * q
+                                var centre = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Vector128.LoadUnsafe(ref cr, (nuint)(o + k)))) * Vector256.LoadUnsafe(ref q0, (nuint)k);
+                                var half = Vector256.LoadUnsafe(ref h0, (nuint)k);
+                                var bl = (centre - half) - Vector256<float>.Zero; var bh = (centre + half) + Vector256<float>.Zero;
+                                if (shrinkBins)
+                                {
+                                    var sq = Vector256.LoadUnsafe(ref s0, (nuint)k); var l2 = centre - sq; var h2 = centre + sq;
+                                    bl = Vector256.ConditionalSelect(Vector256.GreaterThan(l2, bl), l2, bl); bh = Vector256.ConditionalSelect(Vector256.LessThan(h2, bh), h2, bh);
+                                }
+                                Vector.Min(Vector.Max(new Vector<float>(f.Slice(k)), bl.AsVector()), bh.AsVector()).CopyTo(f.Slice(k));
+                            }
+                        }
+                        else if (Vec)
                             for (int k = 0; k < 64; k += vs)
                                 Vector.Min(Vector.Max(new Vector<float>(f.Slice(k)), new Vector<float>(loc, o + k)), new Vector<float>(hic, o + k)).CopyTo(f.Slice(k));
                         else
@@ -605,6 +664,25 @@ public static class Restorer
                                     var z = new Vector<float>(d.Slice(j * 8 + i)) + v128; var old = new Vector<float>(uc, r);
                                     moved += Vector.Abs(z - old); (z + z - old).CopyTo(ubc, r); z.CopyTo(uc, r);
                                 }
+                        else if (fast420)
+                        {
+                            ref float ub0 = ref MemoryMarshal.GetArrayDataReference(ubc); ref float u0 = ref MemoryMarshal.GetArrayDataReference(uc);
+                            ref float sr = ref MemoryMarshal.GetReference(s); ref float dr = ref MemoryMarshal.GetReference(d);
+                            for (int j = 0; j < 8; j++)
+                            {
+                                var dv = Vector256.LoadUnsafe(ref dr, (nuint)(j * 8)) - Vector256.LoadUnsafe(ref sr, (nuint)(j * 8));
+                                var ul = Avx.UnpackLow(dv, dv); var uh = Avx.UnpackHigh(dv, dv);
+                                var dl = Avx.Permute2x128(ul, uh, 0x20); var dh = Avx.Permute2x128(ul, uh, 0x31);     // every delta twice, in order
+                                nuint r = (nuint)(i0 + 2 * j * Wf);
+                                for (int b = 0; b < 2; b++, r += (nuint)Wf)
+                                {
+                                    var z = Vector256.LoadUnsafe(ref ub0, r) + dl; var old = Vector256.LoadUnsafe(ref u0, r);
+                                    ((z + z) - old).StoreUnsafe(ref ub0, r); z.StoreUnsafe(ref u0, r);
+                                    z = Vector256.LoadUnsafe(ref ub0, r + 8) + dh; old = Vector256.LoadUnsafe(ref u0, r + 8);
+                                    ((z + z) - old).StoreUnsafe(ref ub0, r + 8); z.StoreUnsafe(ref u0, r + 8);
+                                }
+                            }
+                        }
                         else
                             for (int j = 0; j < 8; j++)
                                 for (int i = 0; i < 8; i++)
@@ -622,6 +700,7 @@ public static class Restorer
                 if (coverW < Wf || coverH < Hf)
                     Parallel.For(0, Hf, Par, y =>
                     {
+                        if (y >= coverH) PrimalRow(pxc, pyc, uc, ubc, y, Wf, tau, simd, vs);
                         int xs = y < coverH ? coverW : 0;
                         for (int x = xs; x < Wf; x++) { int i = y * Wf + x; float z = ubc[i], old = uc[i]; ubc[i] = 2f * z - old; uc[i] = z; }
                     });
@@ -633,6 +712,29 @@ public static class Restorer
         return u;
     }
 
+    /// <summary>The gradient step of one channel on one row of the working grid: ub = u + tau * div p. The dual field
+    /// is zero in the last column and row, which makes the backward differences the negative adjoint of the forward
+    /// ones.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void PrimalRow(float[] pxc, float[] pyc, float[] uc, float[] ubc, int y, int Wf, float tau, bool simd, int vs)
+    {
+        int row = y * Wf; bool firstRow = y == 0;
+        ubc[row] = uc[row] + tau * (pxc[row] + (firstRow ? pyc[row] : pyc[row] - pyc[row - Wf]));
+        int x = 1;
+        if (simd)
+        {
+            var vtau = new Vector<float>(tau);
+            for (; x + vs <= Wf; x += vs)
+            {
+                int i = row + x;
+                var d = new Vector<float>(pxc, i) - new Vector<float>(pxc, i - 1) + new Vector<float>(pyc, i);
+                if (!firstRow) d -= new Vector<float>(pyc, i - Wf);
+                (new Vector<float>(uc, i) + vtau * d).CopyTo(ubc, i);
+            }
+        }
+        for (; x < Wf; x++) { int i = row + x; ubc[i] = uc[i] + tau * (pxc[i] - pxc[i - 1] + (firstRow ? pyc[i] : pyc[i] - pyc[i - Wf])); }
+    }
+
     /// <summary>Per-pixel weight of the smoothness term: 1 where smoothing is wanted, towards 0 where the picture is
     /// densely detailed (screentone, dither, hatching, grain, fine soft lines). A smoothness prior is right for flat
     /// areas cut by separate edges, where the gradient sits in a few pixels of any small window; where most pixels of
@@ -640,9 +742,10 @@ public static class Restorer
     /// The measure is the participation ratio of the gradient, (mean |g|)^2 / mean g^2: about 1/width of the window
     /// for one edge, near 1 for dense detail. Compression noise is dense too, so the test only counts where the
     /// gradient energy stands clear of the noise scale.</summary>
-    internal static float[] TextureGuard(float[] y, int w, int h, float noise, int radius, float lo, float hi)
+    /// <param name="scratchB">optional work arrays of w * h samples; their contents are overwritten</param>
+    internal static float[] TextureGuard(float[] y, int w, int h, float noise, int radius, float lo, float hi, float[]? scratchB = null, float[]? scratchTmp = null)
     {
-        int n = w * h; var a = new float[n]; var b = new float[n];
+        int n = w * h; var a = new float[n]; var b = scratchB ?? new float[n]; var tmp = scratchTmp ?? new float[n];
         Parallel.For(0, h, Par, row =>
         {
             for (int x = 0; x < w; x++)
@@ -652,8 +755,8 @@ public static class Restorer
                 float e = gx * gx + gy * gy; a[i] = MathF.Sqrt(e); b[i] = e;
             }
         });
-        BoxMean(a, w, h, radius); BoxMean(b, w, h, radius);
-        var g = new float[n]; float r0 = 0.6f * noise, r1 = 1.6f * noise, span = MathF.Max(1e-3f, hi - lo);
+        BoxMean(a, w, h, radius, tmp); BoxMean(b, w, h, radius, tmp);
+        var g = a; float r0 = 0.6f * noise, r1 = 1.6f * noise, span = MathF.Max(1e-3f, hi - lo);   // g[i] is read from a[i] and b[i] alone
         Parallel.For(0, h, Par, row =>
         {
             for (int x = 0; x < w; x++)
@@ -664,16 +767,16 @@ public static class Restorer
                 g[i] = v >= 0f && v <= 1f ? v : 1f;
             }
         });
-        BoxMean(g, w, h, 1);
+        BoxMean(g, w, h, 1, tmp);
         return g;
     }
 
     static float Smooth(float t) { t = Math.Clamp(t, 0f, 1f); return t * t * (3f - 2f * t); }
 
-    /// <summary>In-place mean over a (2r+1) x (2r+1) window, edges clamped.</summary>
-    static void BoxMean(float[] v, int w, int h, int r)
+    /// <summary>In-place mean over a (2r+1) x (2r+1) window, edges clamped. scratch: an optional work array as long as v.</summary>
+    static void BoxMean(float[] v, int w, int h, int r, float[]? scratch = null)
     {
-        var tmp = new float[v.Length]; float inv = 1f / (2 * r + 1);
+        var tmp = scratch ?? new float[v.Length]; float inv = 1f / (2 * r + 1);   // every element read below is written first
         Parallel.For(0, h, Par, y =>
         {
             int row = y * w; double sum = 0;

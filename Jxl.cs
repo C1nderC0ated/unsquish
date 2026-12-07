@@ -53,6 +53,7 @@ public static unsafe class Jxl
 
     [DllImport(L)] static extern IntPtr JxlDecoderCreate(IntPtr mm);
     [DllImport(L)] static extern void JxlDecoderDestroy(IntPtr dec);
+    [DllImport(L)] static extern int JxlDecoderSetParallelRunner(IntPtr dec, IntPtr runner, IntPtr opaque);
     [DllImport(L)] static extern int JxlDecoderSubscribeEvents(IntPtr dec, int events);
     [DllImport(L)] static extern int JxlDecoderSetInput(IntPtr dec, byte* data, nuint size);
     [DllImport(L)] static extern void JxlDecoderCloseInput(IntPtr dec);
@@ -168,14 +169,24 @@ public static unsafe class Jxl
         finally { JxlEncoderDestroy(enc); if (runner != IntPtr.Zero) JxlThreadParallelRunnerDestroy(runner); }
     }
 
-    /// <summary>Rebuilds the original JPEG bytes from a reversibly transcoded JXL; null if not reconstructible.</summary>
-    public static byte[]? ReconstructJpeg(byte[] jxl, int expectedSize)
+    /// <summary>Gives a decoder the thread runner the encoders use (threads: 0 = as many as the restoration). When the
+    /// runner cannot be created or set, the decoder keeps working on the calling thread.</summary>
+    static void SetRunner(IntPtr dec, ref IntPtr runner, int threads)
     {
-        IntPtr dec = JxlDecoderCreate(IntPtr.Zero);
+        if (runnerFn == IntPtr.Zero) return;
+        runner = JxlThreadParallelRunnerCreate(IntPtr.Zero, (nuint)Math.Max(1, threads > 0 ? threads : Restorer.Threads));
+        if (runner != IntPtr.Zero) JxlDecoderSetParallelRunner(dec, runnerFn, runner);
+    }
+
+    /// <summary>Rebuilds the original JPEG bytes from a reversibly transcoded JXL; null if not reconstructible.</summary>
+    public static byte[]? ReconstructJpeg(byte[] jxl, int expectedSize, int threads = 0)
+    {
+        IntPtr dec = JxlDecoderCreate(IntPtr.Zero); IntPtr runner = IntPtr.Zero;
         var outBuf = new byte[Math.Max(expectedSize * 2, 1 << 16)];
         var hIn = GCHandle.Alloc(jxl, GCHandleType.Pinned); var hOut = GCHandle.Alloc(outBuf, GCHandleType.Pinned); GCHandle hImg = default;
         try
         {
+            SetRunner(dec, ref runner, threads);
             // The decoder still walks through the frame, so it may ask for an image buffer; give it a throwaway one.
             if (JxlDecoderSubscribeEvents(dec, DEC_BASIC_INFO | DEC_JPEG_RECONSTRUCTION | DEC_FULL_IMAGE) != DEC_SUCCESS) return null;
             if (JxlDecoderSetInput(dec, (byte*)hIn.AddrOfPinnedObject(), (nuint)jxl.Length) != DEC_SUCCESS) return null;
@@ -199,15 +210,17 @@ public static unsafe class Jxl
             int used = outBuf.Length - (int)JxlDecoderReleaseJPEGBuffer(dec);
             var result = new byte[used]; Buffer.BlockCopy(outBuf, 0, result, 0, used); return result;
         }
-        finally { hIn.Free(); hOut.Free(); if (hImg.IsAllocated) hImg.Free(); JxlDecoderDestroy(dec); }
+        finally { hIn.Free(); hOut.Free(); if (hImg.IsAllocated) hImg.Free(); JxlDecoderDestroy(dec); if (runner != IntPtr.Zero) JxlThreadParallelRunnerDestroy(runner); }
     }
 
     /// <summary>Decodes a JXL to 8-bit RGB (used to verify pixel-lossless output).</summary>
-    public static RgbImage? Decode(byte[] jxl)
+    public static RgbImage? Decode(byte[] jxl, int threads = 0)
     {
         IntPtr dec = JxlDecoderCreate(IntPtr.Zero); var hIn = GCHandle.Alloc(jxl, GCHandleType.Pinned); GCHandle hOut = default; RgbImage? img = null;
+        IntPtr runner = IntPtr.Zero;
         try
         {
+            SetRunner(dec, ref runner, threads);
             if (JxlDecoderSubscribeEvents(dec, DEC_BASIC_INFO | DEC_FULL_IMAGE) != DEC_SUCCESS) return null;
             if (JxlDecoderSetInput(dec, (byte*)hIn.AddrOfPinnedObject(), (nuint)jxl.Length) != DEC_SUCCESS) return null;
             JxlDecoderCloseInput(dec);
@@ -239,7 +252,7 @@ public static unsafe class Jxl
             }
             return img;
         }
-        finally { hIn.Free(); if (hOut.IsAllocated) hOut.Free(); JxlDecoderDestroy(dec); }
+        finally { hIn.Free(); if (hOut.IsAllocated) hOut.Free(); JxlDecoderDestroy(dec); if (runner != IntPtr.Zero) JxlThreadParallelRunnerDestroy(runner); }
     }
 
     static void Check(int status, string what) { if (status != ENC_SUCCESS) throw new Exception("libjxl " + what + " failed (" + status + ")"); }
